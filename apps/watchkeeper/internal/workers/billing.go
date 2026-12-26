@@ -35,11 +35,12 @@ type expiredSubRow struct {
 	priceId       string
 	currency      string
 	currentPeriodEnd time.Time
+	cancelAtPeriodEnd bool
 }
 
 func billingTick(db *sql.DB) {
 	rows, err := db.Query(`
-		SELECT id, user_id, price_id, currency, current_period_end
+		SELECT id, user_id, price_id, currency, current_period_end, cancel_at_period_end
 		FROM billing_subscriptions
 		WHERE status IN ('active','trialing') AND current_period_end <= NOW()`)
 	if err != nil {
@@ -51,7 +52,7 @@ func billingTick(db *sql.DB) {
 	var subs []expiredSubRow
 	for rows.Next() {
 		var s expiredSubRow
-		if err := rows.Scan(&s.id, &s.userId, &s.priceId, &s.currency, &s.currentPeriodEnd); err != nil {
+		if err := rows.Scan(&s.id, &s.userId, &s.priceId, &s.currency, &s.currentPeriodEnd, &s.cancelAtPeriodEnd); err != nil {
 			log.Printf("[billing] scan error: %v", err)
 			continue
 		}
@@ -76,6 +77,12 @@ func billingTick(db *sql.DB) {
 }
 
 func processExpiredSubscription(db *sql.DB, sub expiredSubRow) {
+	// Canceled by the user: the paid period is over, so end it without charging the wallet.
+	if sub.cancelAtPeriodEnd {
+		endCanceledSubscription(db, sub)
+		return
+	}
+
 	var priceCents int
 	var duration string
 	err := db.QueryRow(`SELECT price_cents, duration FROM billing_plan_prices WHERE id=?`, sub.priceId).
@@ -122,7 +129,7 @@ func processExpiredSubscription(db *sql.DB, sub expiredSubRow) {
 	res, err := tx.Exec(`
 		UPDATE billing_subscriptions
 		SET status='active', current_period_start=?, current_period_end=?
-		WHERE id=? AND current_period_end=? AND status IN ('active','trialing')`,
+		WHERE id=? AND current_period_end=? AND cancel_at_period_end=0 AND status IN ('active','trialing')`,
 		newPeriodStart, newPeriodEnd, sub.id, sub.currentPeriodEnd)
 	if err != nil {
 		_ = tx.Rollback()
@@ -234,7 +241,27 @@ func suspendSubscription(db *sql.DB, sub expiredSubRow) {
 	if affected == 0 {
 		return
 	}
+	suspendServers(db, sub)
+}
 
+// endCanceledSubscription does nothing if the subscription was extended after the tick read it.
+func endCanceledSubscription(db *sql.DB, sub expiredSubRow) {
+	res, err := db.Exec(`
+		UPDATE billing_subscriptions SET status='past_due'
+		WHERE id=? AND cancel_at_period_end=1 AND current_period_end=? AND status IN ('active','trialing')`,
+		sub.id, sub.currentPeriodEnd)
+	if err != nil {
+		log.Printf("[billing] end canceled sub %s: %v", sub.id, err)
+		return
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return
+	}
+	suspendServers(db, sub)
+}
+
+func suspendServers(db *sql.DB, sub expiredSubRow) {
 	rows, err := db.Query(`
 		SELECT s.id, s.uuid, n.fqdn, n.scheme, n.daemon_listen, n.token
 		FROM servers s JOIN nodes n ON s.node_id=n.id
