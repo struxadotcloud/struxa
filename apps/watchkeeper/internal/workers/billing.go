@@ -30,11 +30,11 @@ func RunBillingWorker(db *sql.DB) {
 }
 
 type expiredSubRow struct {
-	id            string
-	userId        string
-	priceId       string
-	currency      string
-	currentPeriodEnd time.Time
+	id                string
+	userId            string
+	priceId           string
+	currency          string
+	currentPeriodEnd  time.Time
 	cancelAtPeriodEnd bool
 }
 
@@ -232,7 +232,8 @@ func processExpiredSubscription(db *sql.DB, sub expiredSubRow) {
 func suspendSubscription(db *sql.DB, sub expiredSubRow) {
 	res, err := db.Exec(`
 		UPDATE billing_subscriptions SET status='past_due'
-		WHERE id=? AND status IN ('active','trialing')`, sub.id)
+		WHERE id=? AND current_period_end=? AND status IN ('active','trialing')`,
+		sub.id, sub.currentPeriodEnd)
 	if err != nil {
 		log.Printf("[billing] suspend sub %s: %v", sub.id, err)
 		return
@@ -274,7 +275,7 @@ func suspendServers(db *sql.DB, sub expiredSubRow) {
 
 	type srvRow struct {
 		id, uuid, fqdn, scheme, token string
-		listen                         int
+		listen                        int
 	}
 	var srvs []srvRow
 	for rows.Next() {
@@ -286,7 +287,20 @@ func suspendServers(db *sql.DB, sub expiredSubRow) {
 		srvs = append(srvs, r)
 	}
 
+	suspended := 0
 	for _, srv := range srvs {
+		// The customer may have extended the subscription after the status update
+		// above. Re-check before each server so a paid subscription is not suspended.
+		var status string
+		if err := db.QueryRow(`SELECT status FROM billing_subscriptions WHERE id=?`, sub.id).Scan(&status); err != nil {
+			log.Printf("[billing] re-check sub %s before suspending %s: %v", sub.id, srv.uuid, err)
+			return
+		}
+		if status != "past_due" {
+			log.Printf("[billing] sub %s is %s again - skipping remaining suspensions", sub.id, status)
+			break
+		}
+
 		tok, err := crypto.DecryptToken(srv.token)
 		if err != nil {
 			log.Printf("[billing] failed to decrypt token for server %s: %v", srv.uuid, err)
@@ -297,12 +311,25 @@ func suspendServers(db *sql.DB, sub expiredSubRow) {
 			log.Printf("[billing] kill server %s: %v", srv.uuid, err)
 			continue
 		}
-		if _, err := db.Exec(`UPDATE servers SET suspended=1 WHERE id=?`, srv.id); err != nil {
+		// Only flag the server if the subscription is still past_due, so a
+		// concurrent extension (which reactivates the subscription) wins.
+		res, err := db.Exec(`
+			UPDATE servers SET suspended=1
+			WHERE id=? AND suspended=0
+			  AND EXISTS (SELECT 1 FROM billing_subscriptions WHERE id=? AND status='past_due')`,
+			srv.id, sub.id)
+		if err != nil {
 			log.Printf("[billing] suspend server %s: %v", srv.uuid, err)
+			continue
 		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			log.Printf("[billing] server %s left unsuspended - sub %s is no longer past_due", srv.uuid, sub.id)
+			break
+		}
+		suspended++
 	}
 
-	log.Printf("[billing] subscription %s past_due - %d server(s) suspended", sub.id, len(srvs))
+	log.Printf("[billing] subscription %s past_due - %d server(s) suspended", sub.id, suspended)
 }
 
 func billingUUID() string {
