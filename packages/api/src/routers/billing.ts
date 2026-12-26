@@ -1325,9 +1325,28 @@ export const billingRouter = {
 
       const invoiceNumber = `INV-${Date.now()}-${randomBytes(3).toString("hex").toUpperCase()}`;
 
-      let newPeriodEnd: Date = new Date((sub.currentPeriodEnd ?? now).getTime() + durationDays * 86400 * 1000);
+      let newPeriodStart: Date = sub.currentPeriodEnd ?? now;
+      let newPeriodEnd: Date = new Date(newPeriodStart.getTime() + durationDays * 86400 * 1000);
 
       await db.transaction(async (tx) => {
+        // The billing worker may have changed the subscription since it was read above.
+        const [current] = await tx
+          .select({
+            status: billingSubscriptions.status,
+            currentPeriodEnd: billingSubscriptions.currentPeriodEnd,
+          })
+          .from(billingSubscriptions)
+          .where(eq(billingSubscriptions.id, sub.id))
+          .for("update");
+        if (!current || !["active", "trialing", "past_due"].includes(current.status)) {
+          throw new ORPCError("BAD_REQUEST", { message: "Subscription cannot be extended" });
+        }
+        const wasPastDue = current.status === "past_due";
+        // An ended subscription starts a new period now, otherwise the paid time could already be over.
+        const startsNow = wasPastDue && (!current.currentPeriodEnd || current.currentPeriodEnd < now);
+        newPeriodStart = startsNow ? now : (current.currentPeriodEnd ?? now);
+        newPeriodEnd = new Date(newPeriodStart.getTime() + durationDays * 86400 * 1000);
+
         let balanceAfter = (wallet?.balanceCents ?? 0) - priceCents;
 
         if (priceCents > 0) {
@@ -1351,17 +1370,20 @@ export const billingRouter = {
         await tx
           .update(billingSubscriptions)
           .set({
-            currentPeriodEnd: sql`DATE_ADD(COALESCE(${billingSubscriptions.currentPeriodEnd}, NOW()), INTERVAL ${durationDays} DAY)`,
+            ...(wasPastDue ? { status: "active" as const } : {}),
+            ...(startsNow ? { currentPeriodStart: now } : {}),
+            currentPeriodEnd: newPeriodEnd,
             cancelAtPeriodEnd: false,
             canceledAt: null,
           })
           .where(eq(billingSubscriptions.id, sub.id));
 
-        const updatedSub = await tx.query.billingSubscriptions.findFirst({
-          where: eq(billingSubscriptions.id, sub.id),
-          columns: { currentPeriodEnd: true },
-        });
-        newPeriodEnd = updatedSub?.currentPeriodEnd ?? newPeriodEnd;
+        if (wasPastDue) {
+          await tx
+            .update(servers)
+            .set({ suspended: false })
+            .where(and(eq(servers.subscriptionId, sub.id), eq(servers.suspended, true)));
+        }
 
         await tx.insert(billingInvoices).values({
           id: invoiceId,
@@ -1386,7 +1408,7 @@ export const billingRouter = {
           unitAmountCents: priceCents,
           totalCents: priceCents,
           currency,
-          periodStart: sub.currentPeriodEnd ?? now,
+          periodStart: newPeriodStart,
           periodEnd: newPeriodEnd,
         });
 
